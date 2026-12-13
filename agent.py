@@ -1,0 +1,157 @@
+import os
+import subprocess
+import difflib
+from typing import TypedDict
+from dotenv import load_dotenv
+from langchain_core.tools import tool
+from langchain_groq import ChatGroq
+from langgraph.graph import StateGraph, START, END
+from langgraph.checkpoint.memory import MemorySaver
+
+load_dotenv()
+
+llm = ChatGroq(model="openai/gpt-oss-120b", temperature=0)
+
+
+@tool
+def run_pytest(test_file: str) -> str:
+    """Run unit tests using pytest and return the execution exit code and output."""
+    result = subprocess.run(
+        ["pytest", test_file, "-q"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    return f"EXIT_CODE: {result.returncode}\nOUTPUT:\n{result.stdout}\n{result.stderr}"
+
+
+class AuditState(TypedDict):
+    target_file: str
+    test_file: str
+    initial_code: str
+    current_code: str
+    audit_report: str
+    passed: bool
+    iteration: int
+
+
+def auditor_node(state: AuditState):
+    print(f"\n[Auditor - Pass #{state['iteration']}] Running pytest & security audit...")
+    with open(state["target_file"], "w") as f:
+        f.write(state["current_code"])
+
+    test_output = run_pytest.invoke({"test_file": state["test_file"]})
+    if "EXIT_CODE: 0" in test_output:
+        print("[Auditor] All unit tests PASSED.")
+        return {"passed": True, "audit_report": test_output}
+
+    prompt = (
+        f"Current code:\n```python\n{state['current_code']}\n```\n\n"
+        f"Pytest output:\n{test_output}\n\n"
+        "Summarize the bugs or security vulnerabilities causing the test failures in at most 3 bullet points."
+    )
+    analysis = llm.invoke(prompt)
+    print("[Auditor] Test failures or vulnerabilities detected.")
+    return {
+        "passed": False,
+        "audit_report": f"{test_output}\nANALYSIS:\n{analysis.content}",
+    }
+
+
+def fixer_node(state: AuditState):
+    next_iteration = state["iteration"] + 1
+    print(f"[Fixer] Generating patch (Attempt #{next_iteration})...")
+    prompt = (
+        "Fix the following Python code so that all unit tests pass and SQL Injection is prevented:\n"
+        f"```python\n{state['current_code']}\n```\n\n"
+        f"Audit & Error Report:\n{state['audit_report']}\n\n"
+        "RULE: Output ONLY the complete fixed Python code without explanations or markdown backticks."
+    )
+    response = llm.invoke(prompt)
+    clean_code = response.content.replace("```python", "").replace("```", "").strip()
+    return {"current_code": clean_code, "iteration": next_iteration}
+
+
+def apply_patch_node(state: AuditState):
+    with open(state["target_file"], "w") as f:
+        f.write(state["current_code"] + "\n")
+    print(f"\n[System] Patch permanently applied to '{state['target_file']}'.")
+    return {}
+
+
+def route_audit(state: AuditState) -> str:
+    if state["passed"]:
+        return "ready_to_apply"
+    if state["iteration"] >= 2:
+        print("[Router] Max fix iterations reached.")
+        return "ready_to_apply"
+    return "fix"
+
+
+workflow = StateGraph(AuditState)
+workflow.add_node("auditor", auditor_node)
+workflow.add_node("fixer", fixer_node)
+workflow.add_node("apply_patch", apply_patch_node)
+
+workflow.add_edge(START, "auditor")
+workflow.add_conditional_edges(
+    "auditor",
+    route_audit,
+    {
+        "fix": "fixer",
+        "ready_to_apply": "apply_patch",
+    },
+)
+workflow.add_edge("fixer", "auditor")
+workflow.add_edge("apply_patch", END)
+
+memory = MemorySaver()
+app = workflow.compile(checkpointer=memory, interrupt_before=["apply_patch"])
+
+
+if __name__ == "__main__":
+    target = "samples/app_target.py"
+    test_path = "tests/test_app_target.py"
+
+    with open(target, "r") as f:
+        original_code = f.read()
+
+    config = {"configurable": {"thread_id": "audit-pr-001"}}
+
+    app.invoke(
+        {
+            "target_file": target,
+            "test_file": test_path,
+            "initial_code": original_code,
+            "current_code": original_code,
+            "audit_report": "",
+            "passed": False,
+            "iteration": 0,
+        },
+        config=config,
+    )
+
+    # Restore original file until human approval is granted
+    with open(target, "w") as f:
+        f.write(original_code)
+
+    snapshot = app.get_state(config)
+    print("\n" + "=" * 50)
+    print("HUMAN-IN-THE-LOOP: REVIEW DIFF BEFORE APPLYING")
+    print("=" * 50)
+
+    diff = difflib.unified_diff(
+        original_code.splitlines(),
+        snapshot.values["current_code"].splitlines(),
+        fromfile="a/" + target,
+        tofile="b/" + target,
+        lineterm="",
+    )
+    print("\n".join(diff))
+    print("=" * 50)
+
+    approval = input("\nApply this patch to the target file? (y/n): ").strip().lower()
+    if approval == "y":
+        app.invoke(None, config=config)
+    else:
+        print("[Aborted] Patch discarded. Target file remains unchanged.")
