@@ -1,5 +1,6 @@
 import os
 import subprocess
+import sys
 import difflib
 from typing import TypedDict
 from dotenv import load_dotenv
@@ -34,27 +35,36 @@ class AuditState(TypedDict):
     passed: bool
     iteration: int
 
-
 def auditor_node(state: AuditState):
-    print(f"\n[Auditor - Pass #{state['iteration']}] Running pytest & security audit...")
+    print(f"\n[Auditor - Pass #{state['iteration']}] Auditing '{state['target_file']}'...")
     with open(state["target_file"], "w") as f:
         f.write(state["current_code"])
 
-    test_output = run_pytest.invoke({"test_file": state["test_file"]})
-    if "EXIT_CODE: 0" in test_output:
-        print("[Auditor] All unit tests PASSED.")
-        return {"passed": True, "audit_report": test_output}
+    test_output = ""
+    if state["test_file"] and os.path.exists(state["test_file"]):
+        test_output = run_pytest.invoke({"test_file": state["test_file"]})
+        if "EXIT_CODE: 0" in test_output:
+            print("[Auditor] All unit tests PASSED.")
+            return {"passed": True, "audit_report": test_output}
 
     prompt = (
-        f"Current code:\n```python\n{state['current_code']}\n```\n\n"
-        f"Pytest output:\n{test_output}\n\n"
-        "Summarize the bugs or security vulnerabilities causing the test failures in at most 3 bullet points."
+        f"Current code ({state['target_file']}):\n```\n{state['current_code']}\n```\n\n"
+        f"Test output:\n{test_output or 'No unit test file provided.'}\n\n"
+        "Analyze for bugs, logic errors, or security vulnerabilities. "
+        "If the code is clean and safe, reply with exact word: CLEAN. "
+        "Otherwise summarize the issues in at most 3 bullet points."
     )
     analysis = llm.invoke(prompt)
-    print("[Auditor] Test failures or vulnerabilities detected.")
+    content = analysis.content.strip()
+
+    if content == "CLEAN" and not test_output:
+        print("[Auditor] Code looks CLEAN.")
+        return {"passed": True, "audit_report": "CLEAN"}
+
+    print("[Auditor] Issues or vulnerabilities detected.")
     return {
         "passed": False,
-        "audit_report": f"{test_output}\nANALYSIS:\n{analysis.content}",
+        "audit_report": f"{test_output}\nANALYSIS:\n{content}",
     }
 
 
@@ -62,10 +72,11 @@ def fixer_node(state: AuditState):
     next_iteration = state["iteration"] + 1
     print(f"[Fixer] Generating patch (Attempt #{next_iteration})...")
     prompt = (
-        "Fix the following Python code so that all unit tests pass and SQL Injection is prevented:\n"
-        f"```python\n{state['current_code']}\n```\n\n"
+        f"Fix the following code ({state['target_file']}) based on the audit report. "
+        "Keep the original purpose and function signatures intact:\n"
+        f"```\n{state['current_code']}\n```\n\n"
         f"Audit & Error Report:\n{state['audit_report']}\n\n"
-        "RULE: Output ONLY the complete fixed Python code without explanations or markdown backticks."
+        "RULE: Output ONLY the complete fixed code without explanations or markdown backticks."
     )
     response = llm.invoke(prompt)
     clean_code = response.content.replace("```python", "").replace("```", "").strip()
@@ -108,10 +119,13 @@ workflow.add_edge("apply_patch", END)
 memory = MemorySaver()
 app = workflow.compile(checkpointer=memory, interrupt_before=["apply_patch"])
 
-
 if __name__ == "__main__":
-    target = "samples/app_target.py"
-    test_path = "tests/test_app_target.py"
+    target = sys.argv[1] if len(sys.argv) > 1 else "samples/app_target.py"
+    test_path = sys.argv[2] if len(sys.argv) > 2 else "tests/test_app_target.py"
+
+    if not os.path.exists(target):
+        print(f"[Error] Target file not found: {target}")
+        sys.exit(1)
 
     with open(target, "r") as f:
         original_code = f.read()
@@ -121,7 +135,7 @@ if __name__ == "__main__":
     app.invoke(
         {
             "target_file": target,
-            "test_file": test_path,
+            "test_file": test_path if os.path.exists(test_path) else "",
             "initial_code": original_code,
             "current_code": original_code,
             "audit_report": "",
@@ -136,6 +150,11 @@ if __name__ == "__main__":
         f.write(original_code)
 
     snapshot = app.get_state(config)
+
+    if original_code.strip() == snapshot.values["current_code"].strip():
+        print(f"\n[Auditor] `{target}` is clean. Commit allowed")
+        sys.exit(0)
+
     print("\n" + "=" * 50)
     print("HUMAN-IN-THE-LOOP: REVIEW DIFF BEFORE APPLYING")
     print("=" * 50)
@@ -153,5 +172,7 @@ if __name__ == "__main__":
     approval = input("\nApply this patch to the target file? (y/n): ").strip().lower()
     if approval == "y":
         app.invoke(None, config=config)
+        sys.exit(0)
     else:
-        print("[Aborted] Patch discarded. Target file remains unchanged.")
+        print("[Aborted] Patch discarded. Commit blocked.")
+        sys.exit(1)
